@@ -37,4 +37,9 @@ export class ActionToken {
     enum: ActionTokenType,
   })
   action: ActionTokenType
+
+  // Optional destination organisation selected when a project transfer is
+  // requested. The confirmation transaction validates the transferee's role.
+  @Column('varchar', { length: 36, nullable: true, default: null })
+  targetOrganisationId: string | null
 }

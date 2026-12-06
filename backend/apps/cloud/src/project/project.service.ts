@@ -19,6 +19,7 @@ import {
   Brackets,
   FindOptionsWhere,
   In,
+  IsNull,
 } from 'typeorm'
 import CryptoJS from 'crypto-js'
 import _isEmpty from 'lodash/isEmpty'
@@ -37,7 +38,10 @@ import { compareSync } from 'bcrypt'
 
 import { UserService } from '../user/user.service'
 import { ActionTokensService } from '../action-tokens/action-tokens.service'
-import { ActionTokenType } from '../action-tokens/action-token.entity'
+import {
+  ActionToken,
+  ActionTokenType,
+} from '../action-tokens/action-token.entity'
 import { MailerService } from '../mailer/mailer.service'
 import { LetterTemplate } from '../mailer/letter'
 import { Pagination, PaginationOptionsInterface } from '../common/pagination'
@@ -80,7 +84,23 @@ import {
 import { ReportFrequency } from './enums'
 import { CreateProjectViewDto } from './dto/create-project-view.dto'
 import { Organisation } from '../organisation/entity/organisation.entity'
-import { OrganisationRole } from '../organisation/entity/organisation-member.entity'
+import { OrganisationMember } from '../organisation/entity/organisation-member.entity'
+import {
+  PendingInvitation,
+  PendingInvitationType,
+} from '../pending-invitation/pending-invitation.entity'
+import { DataExport } from '../data-export/entity/data-export.entity'
+import {
+  ProjectTransferAudit,
+  ProjectTransferAuditAction,
+} from './entity/project-transfer-audit.entity'
+import {
+  deduplicateProjectsById,
+  projectCanManage,
+  projectHasMembershipViewAccess,
+  PROJECT_TRANSFER_REVOKE_REASON,
+  resolveTransferTargetOrganisationId,
+} from './project-transfer-policy'
 import {
   ACCOUNT_PLANS,
   DashboardBlockReason,
@@ -277,6 +297,7 @@ export class ProjectService {
           id: true,
           role: true,
           confirmed: true,
+          revokedAt: true,
           user: {
             id: true,
             email: true,
@@ -301,6 +322,7 @@ export class ProjectService {
             },
           },
         },
+        isTransferring: true,
       },
     })
   }
@@ -399,15 +421,50 @@ export class ProjectService {
 
     queryBuilder.skip(options.skip || 0).take(options.take || 100)
 
-    const [results, total] = await queryBuilder.getManyAndCount()
-    const processedResults = await processProjectsUser(results, [
+    const [results] = await queryBuilder.getManyAndCount()
+
+    // Collection joins can produce duplicate hydrated/raw rows for one project.
+    // The dashboard contract is one card per project ID; count through the same
+    // EXISTS predicates without multiplying share/organisation rows.
+    const uniqueResults = deduplicateProjectsById(results)
+    const countQuery = this.projectsRepository.createQueryBuilder('project')
+    countQuery.where(
+      new Brackets((qb) => {
+        qb.where('project.adminId = :userId')
+          .orWhere(
+            'EXISTS (SELECT 1 FROM project_share ps WHERE ps.projectId = project.id AND ps.userId = :userId)',
+          )
+          .orWhere(
+            'EXISTS (SELECT 1 FROM organisation_member om WHERE om.organisationId = project.organisationId AND om.userId = :userId AND om.confirmed = true)',
+          )
+      }),
+      { userId },
+    )
+
+    if (allowedProjectIds) {
+      countQuery.andWhere(
+        allowedProjectIds.length
+          ? 'project.id IN (:...allowedProjectIds)'
+          : '1 = 0',
+        { allowedProjectIds },
+      )
+    }
+
+    if (search?.trim()) {
+      countQuery
+        .andWhere('project.name LIKE :search')
+        .setParameter('search', `%${search.trim()}%`)
+    }
+
+    const uniqueTotal = await countQuery.getCount()
+    const processedResults = await processProjectsUser(uniqueResults, [
       'share',
       'organisation.members',
     ])
 
     return new Pagination<Project>({
       results: processedResults,
-      total,
+      total: uniqueTotal,
     })
   }
 
@@ -710,18 +767,7 @@ export class ProjectService {
     uid: string | null,
     password?: string | null,
   ): void {
-    if (
-      project.public ||
-      uid === project.admin?.id ||
-      _findIndex(
-        project.share,
-        ({ user, confirmed }) => user?.id === uid && confirmed === true,
-      ) !== -1 ||
-      _findIndex(
-        project.organisation?.members,
-        (member) => member.user?.id === uid && member.confirmed === true,
-      ) !== -1
-    ) {
+    if (project.public || projectHasMembershipViewAccess(project, uid)) {
       return null
     }
 
@@ -748,24 +794,7 @@ export class ProjectService {
     uid: string,
     message = 'You are not allowed to manage this project',
   ): void {
-    if (
-      uid === project.admin?.id ||
-      _findIndex(
-        project.share,
-        (share) =>
-          share.user?.id === uid &&
-          share.role === Role.admin &&
-          share.confirmed === true,
-      ) !== -1 ||
-      _findIndex(
-        project.organisation?.members,
-        (member) =>
-          member.user?.id === uid &&
-          member.confirmed === true &&
-          (member.role === OrganisationRole.admin ||
-            member.role === OrganisationRole.owner),
-      ) !== -1
-    ) {
+    if (projectCanManage(project, uid)) {
       return null
     }
 
@@ -1707,17 +1736,34 @@ export class ProjectService {
     return bytes.toString(CryptoJS.enc.Utf8)
   }
 
-  async transferProject(
-    projectId: string,
-    name: string,
-    userId: string,
-    email: string,
-    origin: string,
-  ) {
+  async transferProject(input: {
+    projectId: string
+    projectName: string
+    transfereeId: string
+    transfereeEmail: string
+    origin: string
+    requesterId: string
+    currentOwnerId: string
+    currentOrganisationId?: string | null
+    targetOrganisationId?: string | null
+  }) {
+    const {
+      projectId,
+      projectName,
+      transfereeId,
+      transfereeEmail,
+      origin,
+      requesterId,
+      currentOwnerId,
+      currentOrganisationId = null,
+      targetOrganisationId = null,
+    } = input
+
     const actionToken = await this.actionTokens.createActionToken(
-      userId,
+      transfereeId,
       ActionTokenType.TRANSFER_PROJECT,
       projectId,
+      targetOrganisationId,
     )
 
     await this.projectsRepository.update(
@@ -1727,6 +1773,20 @@ export class ProjectService {
       },
     )
 
+    await this.projectsRepository.manager
+      .getRepository(ProjectTransferAudit)
+      .save({
+        projectId,
+        tokenId: actionToken.id,
+        actorId: requesterId,
+        fromOwnerId: currentOwnerId,
+        toOwnerId: transfereeId,
+        fromOrganisationId: currentOrganisationId,
+        toOrganisationId: targetOrganisationId,
+        action: ProjectTransferAuditAction.Requested,
+        details: JSON.stringify({ targetOrganisationId }),
+      })
+
     const confirmUrl = `${
       isDevelopment ? origin : PRODUCTION_ORIGIN
     }/project/transfer/confirm?token=${actionToken.id}`
@@ -1734,40 +1794,246 @@ export class ProjectService {
       isDevelopment ? origin : PRODUCTION_ORIGIN
     }/project/transfer/cancel?token=${actionToken.id}`
 
-    await this.mailerService.sendEmail(email, LetterTemplate.ProjectTransfer, {
-      confirmUrl,
-      cancelUrl,
-      name,
-    })
+    await this.mailerService.sendEmail(
+      transfereeEmail,
+      LetterTemplate.ProjectTransfer,
+      {
+        confirmUrl,
+        cancelUrl,
+        name: projectName,
+      },
+    )
   }
 
-  async confirmTransferProject(
-    projectId: string,
-    userId: string,
-    oldAdminId: string,
-    token: string,
-  ) {
-    await this.projectsRepository.update(
-      { id: projectId },
-      { admin: { id: userId }, isTransferring: false },
-    )
-    await this.projectShareRepository.save({
-      user: { id: oldAdminId },
-      project: { id: projectId },
-      confirmed: true,
-      role: Role.admin,
-    })
-    await this.actionTokens.deleteActionToken(token)
+  async confirmTransferProject(input: {
+    projectId: string
+    transfereeId: string
+    oldAdminId: string
+    tokenId: string
+    targetOrganisationId?: string | null
+  }) {
+    const summary = await this.projectsRepository.manager.transaction(
+      async (manager) => {
+        const projectRepository = manager.getRepository(Project)
+        const project = await projectRepository.findOne({
+          where: { id: input.projectId },
+          lock: { mode: 'pessimistic_write' },
+          relations: ['admin', 'organisation'],
+        })
 
-    await deleteProjectRedis(projectId)
+        if (!project) {
+          throw new NotFoundException('Project not found.')
+        }
+
+        if (!project.isTransferring) {
+          throw new ConflictException(
+            'The project transfer is no longer pending.',
+          )
+        }
+
+        const oldOwnerId = project.admin?.id ?? input.oldAdminId
+        const fromOrganisationId = project.organisation?.id ?? null
+        const memberships = await manager.find(OrganisationMember, {
+          where: {
+            user: { id: input.transfereeId },
+            confirmed: true,
+          },
+          relations: ['organisation'],
+        })
+
+        let toOrganisationId: string | null = input.targetOrganisationId ?? null
+        try {
+          toOrganisationId = resolveTransferTargetOrganisationId({
+            requestedOrganisationId: toOrganisationId,
+            currentOrganisationId: fromOrganisationId,
+            transfereeMemberships: memberships.map((membership) => ({
+              organisationId: membership.organisation.id,
+              role: membership.role,
+              confirmed: membership.confirmed,
+            })),
+          })
+        } catch (error) {
+          if (
+            error instanceof Error &&
+            error.message === 'TRANSFER_TARGET_ORGANISATION_FORBIDDEN'
+          ) {
+            throw new ForbiddenException(
+              'The transferee is not an administrator of the selected organisation.',
+            )
+          }
+
+          throw error
+        }
+
+        const revokedAt = new Date()
+
+        // Owner + organisation switch is the first write in the same transaction.
+        // Every permission/invitation/export mutation below commits or rolls back
+        // together with this row.
+        await projectRepository.update(
+          { id: input.projectId },
+          {
+            admin: { id: input.transfereeId } as Project['admin'],
+            organisation: toOrganisationId
+              ? ({ id: toOrganisationId } as Organisation)
+              : null,
+            isTransferring: false,
+          },
+        )
+
+        const pendingInvitationRepository =
+          manager.getRepository(PendingInvitation)
+        const revokedProjectInvitations =
+          await pendingInvitationRepository.update(
+            {
+              type: PendingInvitationType.PROJECT_SHARE,
+              projectId: input.projectId,
+              revokedAt: IsNull(),
+            },
+            {
+              revokedAt,
+              revokeReason: PROJECT_TRANSFER_REVOKE_REASON,
+            },
+          )
+
+        const revokedOrganisationInvitations = fromOrganisationId
+          ? await pendingInvitationRepository.update(
+              {
+                type: PendingInvitationType.ORGANISATION_MEMBER,
+                organisationId: fromOrganisationId,
+                revokedAt: IsNull(),
+              },
+              {
+                revokedAt,
+                revokeReason: PROJECT_TRANSFER_REVOKE_REASON,
+              },
+            )
+          : { affected: 0 }
+
+        const projectShareRepository = manager.getRepository(ProjectShare)
+        const revokedOldOwnerShares = await projectShareRepository.update(
+          {
+            project: { id: input.projectId },
+            user: { id: oldOwnerId },
+            revokedAt: IsNull(),
+          },
+          {
+            confirmed: false,
+            revokedAt,
+          },
+        )
+
+        // The transferee may already have a redundant share row. Once they are
+        // the owner, supersede that grant so list joins and authorization do not
+        // retain a second ownership path.
+        const supersededTransfereeShares = await projectShareRepository.update(
+          {
+            project: { id: input.projectId },
+            user: { id: input.transfereeId },
+            revokedAt: IsNull(),
+          },
+          {
+            confirmed: false,
+            revokedAt,
+          },
+        )
+
+        const dataExportRepository = manager.getRepository(DataExport)
+        const updatedExportConnections = await dataExportRepository.update(
+          { projectId: input.projectId },
+          { ownerId: input.transfereeId },
+        )
+
+        await manager.getRepository(ActionToken).delete({ id: input.tokenId })
+
+        const auditDetails = {
+          revokedProjectInvitations: Number(
+            revokedProjectInvitations.affected ?? 0,
+          ),
+          revokedOrganisationInvitations: Number(
+            revokedOrganisationInvitations.affected ?? 0,
+          ),
+          revokedOldOwnerShares: Number(revokedOldOwnerShares.affected ?? 0),
+          supersededTransfereeShares: Number(
+            supersededTransfereeShares.affected ?? 0,
+          ),
+          updatedExportConnections: Number(
+            updatedExportConnections.affected ?? 0,
+          ),
+        }
+
+        await manager.getRepository(ProjectTransferAudit).save({
+          projectId: input.projectId,
+          tokenId: input.tokenId,
+          actorId: input.transfereeId,
+          fromOwnerId: oldOwnerId,
+          toOwnerId: input.transfereeId,
+          fromOrganisationId,
+          toOrganisationId,
+          action: ProjectTransferAuditAction.Confirmed,
+          details: JSON.stringify(auditDetails),
+        })
+
+        return {
+          projectId: input.projectId,
+          ownerId: input.transfereeId,
+          organisationId: toOrganisationId,
+          ...auditDetails,
+        }
+      },
+    )
+
+    await deleteProjectRedis(input.projectId)
+    return summary
   }
 
-  async cancelTransferProject(token: string, projectId: string) {
-    await this.projectsRepository.update(
-      { id: projectId },
-      { isTransferring: false },
-    )
-    await this.actionTokens.deleteActionToken(token)
+  async cancelTransferProject(input: {
+    projectId: string
+    tokenId: string
+    actorId?: string | null
+  }) {
+    await this.projectsRepository.manager.transaction(async (manager) => {
+      const projectRepository = manager.getRepository(Project)
+      const project = await projectRepository.findOne({
+        where: { id: input.projectId },
+        lock: { mode: 'pessimistic_write' },
+        relations: ['admin', 'organisation'],
+      })
+
+      if (!project) {
+        throw new NotFoundException('Project not found.')
+      }
+
+      // Cancellation only clears the pending-transfer marker and token. It
+      // must not change owner, organisation, shares, invitations or exports.
+      await projectRepository.update(
+        { id: input.projectId },
+        {
+          isTransferring: false,
+        },
+      )
+      await manager.getRepository(ActionToken).delete({ id: input.tokenId })
+
+      await manager.getRepository(ProjectTransferAudit).save({
+        projectId: input.projectId,
+        tokenId: input.tokenId,
+        actorId: input.actorId ?? project.admin?.id ?? 'unknown',
+        fromOwnerId: project.admin?.id ?? '',
+        toOwnerId: null,
+        fromOrganisationId: project.organisation?.id ?? null,
+        toOrganisationId: null,
+        action: ProjectTransferAuditAction.Cancelled,
+        details: JSON.stringify({
+          changedOwner: false,
+          changedOrganisation: false,
+          revokedInvitations: 0,
+          revokedShares: 0,
+          updatedExports: 0,
+        }),
+      })
+    })
+
+    await deleteProjectRedis(input.projectId)
   }
 
   async getProjectsByUserId(userId: string) {

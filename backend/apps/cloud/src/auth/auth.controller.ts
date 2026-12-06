@@ -18,6 +18,7 @@ import {
   UnauthorizedException,
   BadRequestException,
   NotFoundException,
+  GoneException,
   Headers,
 } from '@nestjs/common'
 import {
@@ -482,6 +483,12 @@ export class AuthController {
       throw new NotFoundException('Invitation not found or has expired')
     }
 
+    if (invitation.revokedAt) {
+      throw new GoneException(
+        'This invitation was revoked when the project ownership or organisation changed.',
+      )
+    }
+
     const inviter = await this.userService.findUserById(invitation.inviterId)
 
     let targetName = ''
@@ -543,6 +550,12 @@ export class AuthController {
       throw new NotFoundException('Invitation not found or has expired')
     }
 
+    if (invitation.revokedAt) {
+      throw new GoneException(
+        'This invitation was revoked when the project ownership or organisation changed.',
+      )
+    }
+
     const user = await this.userService.findOne({
       where: { id: userId },
     })
@@ -585,6 +598,12 @@ export class AuthController {
 
     if (!invitation) {
       throw new NotFoundException('Invitation not found or has expired')
+    }
+
+    if (invitation.revokedAt) {
+      throw new GoneException(
+        'This invitation was revoked when the project ownership or organisation changed.',
+      )
     }
 
     if (invitation.email !== body.email) {

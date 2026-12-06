@@ -39,11 +39,13 @@ export class ActionTokensService {
     userId: string,
     action: ActionTokenType,
     newValue?: string,
+    targetOrganisationId?: string | null,
   ) {
     return this.actionTokensRepository.save({
       user: { id: userId },
       action,
       newValue,
+      targetOrganisationId: targetOrganisationId ?? null,
     })
   }
 

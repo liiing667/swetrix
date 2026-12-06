@@ -38,4 +38,12 @@ export class PendingInvitation {
 
   @CreateDateColumn()
   created: Date
+
+  // Soft revocation preserves the invitation row as audit history while making
+  // the link unusable. Project transfer uses this instead of deleting old links.
+  @Column('datetime', { nullable: true, default: null })
+  revokedAt: Date | null
+
+  @Column('varchar', { length: 128, nullable: true, default: null })
+  revokeReason: string | null
 }

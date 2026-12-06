@@ -202,6 +202,12 @@ export class AuthService {
     let redeemed = 0
 
     for (const pending of pendingInvitations) {
+      // Revoked invitations are audit records and must never be redeemed or
+      // removed by the bulk cleanup that follows successful registration.
+      if (pending.revokedAt) {
+        continue
+      }
+
       if (
         pending.type === PendingInvitationType.PROJECT_SHARE &&
         pending.projectId
@@ -256,9 +262,9 @@ export class AuthService {
           }
         }
       }
-    }
 
-    await this.pendingInvitationService.deleteAllByEmail(user.email)
+      await this.pendingInvitationService.delete(pending.id)
+    }
 
     return redeemed
   }

@@ -1420,6 +1420,10 @@ export class ProjectController {
       throw new NotFoundException('Project not found.')
     }
 
+    if (project.isTransferring) {
+      throw new ConflictException('A project transfer is already pending.')
+    }
+
     const user = await this.userService.findOne({
       where: { email: body.email },
     })
@@ -1432,13 +1436,31 @@ export class ProjectController {
       throw new ConflictException('You cannot transfer project to yourself.')
     }
 
-    await this.projectService.transferProject(
-      body.projectId,
-      project.name,
-      user.id,
-      user.email,
-      headers.origin,
-    )
+    if (body.organisationId) {
+      const canManageTargetOrganisation =
+        await this.organisationService.canManageOrganisation(
+          body.organisationId,
+          user.id,
+        )
+
+      if (!canManageTargetOrganisation) {
+        throw new ForbiddenException(
+          'The transferee is not allowed to own projects in the selected organisation.',
+        )
+      }
+    }
+
+    await this.projectService.transferProject({
+      projectId: body.projectId,
+      projectName: project.name,
+      transfereeId: user.id,
+      transfereeEmail: user.email,
+      origin: headers.origin,
+      requesterId: userId,
+      currentOwnerId: project.admin?.id ?? userId,
+      currentOrganisationId: project.organisation?.id ?? null,
+      targetOrganisationId: body.organisationId ?? null,
+    })
   }
 
   @Get('transfer')
@@ -1467,12 +1489,13 @@ export class ProjectController {
       throw new NotFoundException('Project not found.')
     }
 
-    await this.projectService.confirmTransferProject(
-      actionToken.newValue,
-      actionToken.user.id,
-      project.admin.id,
-      actionToken.id,
-    )
+    await this.projectService.confirmTransferProject({
+      projectId: actionToken.newValue,
+      transfereeId: actionToken.user.id,
+      oldAdminId: project.admin.id,
+      tokenId: actionToken.id,
+      targetOrganisationId: actionToken.targetOrganisationId,
+    })
   }
 
   @Delete('transfer')
@@ -1501,7 +1524,11 @@ export class ProjectController {
       throw new NotFoundException('Project not found.')
     }
 
-    await this.projectService.cancelTransferProject(actionToken.id, project.id)
+    await this.projectService.cancelTransferProject({
+      projectId: project.id,
+      tokenId: actionToken.id,
+      actorId: actionToken.user.id,
+    })
   }
 
   @Delete(':projectId/subscribers/:subscriberId')

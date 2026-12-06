@@ -59,6 +59,11 @@ export class ProjectShare {
   @Column({ type: 'timestamp', default: () => 'CURRENT_TIMESTAMP' })
   updated: Date
 
+  // Set when an ownership transfer supersedes a redundant/old-admin grant.
+  // The row and role remain for audit; authorization treats it as inactive.
+  @Column({ type: 'datetime', nullable: true, default: null })
+  revokedAt: Date | null
+
   @BeforeUpdate()
   updateTimestamp() {
     this.updated = new Date()

@@ -18,6 +18,7 @@ import {
   Annotation,
   PinnedProject,
   ProxyDomain,
+  ProjectTransferAudit,
 } from './entity'
 import { ProxyDomainService } from './proxy-domain.service'
 import { ProxyDomainConnectService } from './proxy-domain-connect.service'
@@ -43,6 +44,7 @@ import { PendingInvitationModule } from '../pending-invitation/pending-invitatio
       ProjectViewCustomEventEntity,
       PinnedProject,
       ProxyDomain,
+      ProjectTransferAudit,
     ]),
     forwardRef(() => UserModule),
     forwardRef(() => OrganisationModule),
