@@ -25,6 +25,8 @@
     "lint:tsc": "tsc --noEmit",
     "test:v2": "jest --config jest.v2.config.js",
     "test:idempotency": "jest --config jest.idempotency.config.js",
+    "test:alert-window": "node --no-warnings --experimental-strip-types tests/alert-window-dedup-recovery.test.ts",
+    "test:alert-window-flow": "node --no-warnings --experimental-strip-types scripts/alert-window-dedup-recovery-flow.ts",
     "test:community-startup": "node --test tests/community-*.test.*",
     "find-deadcode": "ts-prune",
     "sentry:sourcemaps": "sentry-cli sourcemaps inject --org swetrix --project swetrix-api ./dist && sentry-cli sourcemaps upload --org swetrix --project swetrix-api ./dist",

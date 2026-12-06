@@ -21,6 +21,11 @@ import _reduce from 'lodash/reduce'
 import _filter from 'lodash/filter'
 
 import { AlertService } from '../alert/alert.service'
+import { AlertLifecycleService } from '../alert/lifecycle/alert-lifecycle.service'
+import {
+  ALERT_NOTIFICATION_KIND,
+  alignMetricWindow,
+} from '../alert/lifecycle/alert-window-lifecycle'
 import { QueryCondition, QueryMetric, QueryTime } from '../alert/dto/alert.dto'
 import { ReportFrequency } from '../project/enums'
 import { TelegramService } from '../integrations/telegram/telegram.service'
@@ -70,6 +75,7 @@ import { PaddleAdapter } from '../revenue/adapters/paddle.adapter'
 import { StripeAdapter } from '../revenue/adapters/stripe.adapter'
 import { ProxyDomainService } from '../project/proxy-domain.service'
 import { ChannelDispatcherService } from '../notification-channel/dispatchers/channel-dispatcher.service'
+import type { RenderedAlertMessage } from '../notification-channel/dispatchers/types'
 import {
   TemplateRendererService,
   DEFAULT_EMAIL_SUBJECT_TEMPLATE,
@@ -270,6 +276,7 @@ export class TaskManagerService {
     private readonly projectService: ProjectService,
     private readonly actionTokensService: ActionTokensService,
     private readonly alertService: AlertService,
+    private readonly alertLifecycle: AlertLifecycleService,
     private readonly logger: AppLoggerService,
     private readonly telegramService: TelegramService,
     private readonly configService: ConfigService,
@@ -317,6 +324,50 @@ export class TaskManagerService {
         )
       : alert.name
     return { body, telegramBody, subject, context: ctxRecord }
+  }
+
+  private renderRecoveryAlertMessage(
+    alert: { name: string; id: string },
+    incident: {
+      ruleVersion: number
+      windowKey: string
+      recoveredAt: number | null
+    },
+    value: number,
+    projectId: string,
+  ): RenderedAlertMessage {
+    const clientUrl =
+      this.configService.get<string>('CLIENT_URL') || 'https://swetrix.com'
+    const recoveredAt = incident.recoveredAt
+      ? new Date(incident.recoveredAt).toISOString()
+      : new Date().toISOString()
+    const subject = `${alert.name} recovered`
+    const body = [
+      `Alert "${alert.name}" has recovered.`,
+      `Alert ID: ${alert.id}`,
+      `Rule version: v${incident.ruleVersion}`,
+      `Metric window: ${incident.windowKey}`,
+      `Current metric value: ${value}`,
+      `Recovered at: ${recoveredAt}`,
+      `Dashboard: ${clientUrl}/projects/${projectId}`,
+    ].join('\n')
+
+    return {
+      body,
+      telegramBody: body,
+      subject,
+      context: {
+        type: 'alert_recovery',
+        alert_id: alert.id,
+        alert_name: alert.name,
+        project_id: projectId,
+        rule_version: incident.ruleVersion,
+        window_key: incident.windowKey,
+        value,
+        recovered_at: recoveredAt,
+        dashboard_url: `${clientUrl}/projects/${projectId}`,
+      },
+    }
   }
 
   /**
@@ -1654,21 +1705,10 @@ export class TaskManagerService {
         if (!project) return
         if (!alert.channels || alert.channels.length === 0) return
 
-        if (
-          alert.lastTriggered !== null &&
-          alert.queryMetric !== QueryMetric.ERRORS &&
-          !(
-            alert.queryMetric === QueryMetric.CUSTOM_EVENTS &&
-            alert.alertOnEveryCustomEvent
-          )
-        ) {
-          const lastTriggered = new Date(alert.lastTriggered)
-          const now = new Date()
-
-          if (now.getTime() - lastTriggered.getTime() < 24 * 60 * 60 * 1000) {
-            return
-          }
-        }
+        // Duplicate scans are converged by AlertLifecycleService using
+        // (alertId, ruleVersion, aligned metric window). The legacy 24h
+        // lastTriggered throttle is intentionally not used here because it can
+        // suppress a genuinely new anomaly in a later window.
 
         let query: string
         const queryParams: Record<string, any> = { pid: project.id }
@@ -1767,7 +1807,59 @@ export class TaskManagerService {
                   alert.queryCondition as QueryCondition,
                 )
 
+        const windowDurationSeconds =
+          alert.queryMetric === QueryMetric.ERRORS ||
+          (alert.queryMetric === QueryMetric.CUSTOM_EVENTS &&
+            alert.alertOnEveryCustomEvent)
+            ? CRON_INTERVAL_SECONDS
+            : getQueryTime(alert.queryTime as QueryTime) ||
+              CRON_INTERVAL_SECONDS
+        const metricWindow = alignMetricWindow(
+          Date.now(),
+          windowDurationSeconds,
+        )
+        const lifecycleEvaluation = await this.alertLifecycle.evaluateScan({
+          alert,
+          window: metricWindow,
+          abnormal: conditionMet,
+          value: count,
+          occurredAt: new Date(),
+          sequence: Date.now(),
+          channels: alert.channels,
+          threshold: alert.queryValue ?? null,
+          condition: alert.queryCondition ?? null,
+          details: {
+            count,
+            windowDurationSeconds,
+            scanIntervalSeconds: CRON_INTERVAL_SECONDS,
+          },
+        })
+
         if (!conditionMet) {
+          if (
+            lifecycleEvaluation.action === 'recovered' &&
+            lifecycleEvaluation.incident
+          ) {
+            const recoveryMessage = this.renderRecoveryAlertMessage(
+              alert,
+              lifecycleEvaluation.incident,
+              count,
+              project.id,
+            )
+            await this.alertLifecycle.dispatchEvaluationNotifications({
+              evaluation: lifecycleEvaluation,
+              kind: ALERT_NOTIFICATION_KIND.RECOVERY,
+              channels: alert.channels,
+              message: recoveryMessage,
+            })
+          }
+          return
+        }
+
+        if (
+          lifecycleEvaluation.action !== 'opened' ||
+          !lifecycleEvaluation.incident
+        ) {
           return
         }
 
@@ -1908,13 +2000,14 @@ export class TaskManagerService {
         const hasEmail = alert.channels.some(
           (c) => c.type === NotificationChannelType.EMAIL,
         )
-        // @ts-expect-error TypeORM typing for partial update
-        await this.alertService.update(alert.id, {
-          lastTriggered: new Date(),
-        })
 
         const message = this.renderAlertMessage(alert, context, hasEmail)
-        await this.channelDispatcher.dispatch(alert.channels, message)
+        await this.alertLifecycle.dispatchEvaluationNotifications({
+          evaluation: lifecycleEvaluation,
+          kind: ALERT_NOTIFICATION_KIND.TRIGGER,
+          channels: alert.channels,
+          message,
+        })
       } catch (reason) {
         this.logger.error(
           `[CRON WORKER](checkMetricAlerts) Failed to process alert ${alert.id}: ${reason}`,

@@ -596,6 +596,7 @@ export async function action({ request, params }: ActionFunctionArgs) {
     'get-goal-chart',
     'get-project-alerts',
     'get-alert',
+    'get-alert-history',
     'get-project-feature-flags',
     'get-feature-flag',
     'get-feature-flag-stats',
@@ -945,6 +946,31 @@ export async function action({ request, params }: ActionFunctionArgs) {
 
       return data<ProjectViewActionData>(
         { intent, success: true },
+        { headers: createHeadersWithCookies(result.cookies) },
+      )
+    }
+
+    case 'acknowledge-alert-incident': {
+      const alertId = formData.get('alertId')?.toString() || ''
+      const incidentId = formData.get('incidentId')?.toString() || ''
+
+      const result = await serverFetch(
+        request,
+        `alert/${alertId}/incidents/${incidentId}/acknowledge`,
+        {
+          method: 'POST',
+        },
+      )
+
+      if (result.error) {
+        return data<ProjectViewActionData>(
+          { intent, error: result.error as string },
+          { status: 400 },
+        )
+      }
+
+      return data<ProjectViewActionData>(
+        { intent, success: true, data: result.data },
         { headers: createHeadersWithCookies(result.cookies) },
       )
     }
@@ -2245,6 +2271,31 @@ export async function action({ request, params }: ActionFunctionArgs) {
       const result = await serverFetch(request, `alert/${alertId}`, {
         method: 'GET',
       })
+
+      if (result.error) {
+        return data<ProjectViewActionData>(
+          { intent, error: result.error as string },
+          { status: 400 },
+        )
+      }
+
+      return data<ProjectViewActionData>(
+        { intent, success: true, data: result.data },
+        { headers: createHeadersWithCookies(result.cookies) },
+      )
+    }
+
+    case 'get-alert-history': {
+      const alertId = formData.get('alertId')?.toString()
+      const take = formData.get('take')?.toString() || '50'
+
+      const result = await serverFetch(
+        request,
+        `alert/${alertId}/history?take=${encodeURIComponent(take)}`,
+        {
+          method: 'GET',
+        },
+      )
 
       if (result.error) {
         return data<ProjectViewActionData>(

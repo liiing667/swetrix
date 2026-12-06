@@ -20,6 +20,7 @@ import {
 import { In } from 'typeorm'
 import { ApiTags, ApiResponse, ApiBearerAuth } from '@nestjs/swagger'
 import _isEmpty from 'lodash/isEmpty'
+import _isEqual from 'lodash/isEqual'
 import _map from 'lodash/map'
 import _omit from 'lodash/omit'
 import _pick from 'lodash/pick'
@@ -47,6 +48,7 @@ import {
   TemplateRendererService,
 } from '../notification-channel/template-renderer.service'
 import { NotificationChannelType } from '../notification-channel/entity/notification-channel.entity'
+import { AlertLifecycleService } from './lifecycle/alert-lifecycle.service'
 
 const ALERTS_MAXIMUM = ACCOUNT_PLANS[PlanCode.free].maxAlerts
 
@@ -60,6 +62,7 @@ export class AlertController {
     private readonly userService: UserService,
     private readonly channelService: NotificationChannelService,
     private readonly templateRenderer: TemplateRendererService,
+    private readonly alertLifecycle: AlertLifecycleService,
   ) {}
 
   @ApiBearerAuth()
@@ -99,6 +102,66 @@ export class AlertController {
     this.projectService.allowedToView(project, userId)
 
     return _omit(alert, ['project'])
+  }
+
+  @ApiBearerAuth()
+  @Get('/:alertId/history')
+  @Auth()
+  @ApiResponse({ status: 200 })
+  async getAlertHistory(
+    @CurrentUserId() userId: string,
+    @Param('alertId', new ParseUUIDPipe({ version: '4' })) alertId: string,
+    @Query('take', new ParseIntPipe({ optional: true })) take?: number,
+  ) {
+    this.logger.log({ userId, alertId }, 'GET /alert/:alertId/history')
+
+    const alert = await this.alertService.findOne({
+      where: { id: alertId },
+      relations: ['project'],
+    })
+
+    if (_isEmpty(alert)) {
+      throw new NotFoundException('Alert not found')
+    }
+
+    const project = await this.projectService.getFullProject(alert.project.id)
+    this.projectService.allowedToView(project, userId)
+
+    return this.alertLifecycle.getHistory(alertId, take ?? 50)
+  }
+
+  @ApiBearerAuth()
+  @Post('/:alertId/incidents/:incidentId/acknowledge')
+  @Auth()
+  @ApiResponse({ status: 200 })
+  async acknowledgeAlertIncident(
+    @CurrentUserId() userId: string,
+    @Param('alertId', new ParseUUIDPipe({ version: '4' })) alertId: string,
+    @Param('incidentId', new ParseUUIDPipe({ version: '4' }))
+    incidentId: string,
+  ) {
+    this.logger.log(
+      { userId, alertId, incidentId },
+      'POST /alert/:alertId/incidents/:incidentId/acknowledge',
+    )
+
+    const alert = await this.alertService.findOne({
+      where: { id: alertId },
+      relations: ['project'],
+    })
+
+    if (_isEmpty(alert)) {
+      throw new NotFoundException('Alert not found')
+    }
+
+    const project = await this.projectService.getFullProject(alert.project.id)
+    this.projectService.allowedToManage(
+      project,
+      userId,
+      'You are not allowed to acknowledge alerts for this project',
+    )
+
+    return this.alertLifecycle.acknowledgeIncident(alertId, incidentId, userId)
   }
 
   @ApiBearerAuth()
@@ -228,6 +291,7 @@ export class AlertController {
     try {
       const alert: Partial<Alert> = {
         name: alertDTO.name,
+        ruleVersion: 1,
         queryMetric: alertDTO.queryMetric,
         queryCondition: alertDTO.queryCondition ?? null,
         queryValue: alertDTO.queryValue ?? null,
@@ -359,6 +423,32 @@ export class AlertController {
       updatePayload.alertOnEveryCustomEvent = alertDTO.alertOnEveryCustomEvent
     }
 
+    const ruleChangingKeys: Array<keyof Alert> = [
+      'queryMetric',
+      'queryCondition',
+      'queryValue',
+      'queryTime',
+      'queryCustomEvent',
+      'alertOnNewErrorsOnly',
+      'alertOnEveryCustomEvent',
+    ]
+    const currentRuleVersion = alert.ruleVersion ?? 1
+    const ruleChanged = ruleChangingKeys.some(
+      (key) =>
+        key in updatePayload && !_isEqual(updatePayload[key], alert[key]),
+    )
+    updatePayload.ruleVersion = ruleChanged
+      ? currentRuleVersion + 1
+      : currentRuleVersion
+
+    if (ruleChanged) {
+      // The top-level alert badge is a projection of the current rule version.
+      // The previous version's incident remains in alert history and is closed
+      // by its own ordered recovery event.
+      updatePayload.lifecycleStatus = null
+      updatePayload.currentIncidentId = null
+    }
+
     await this.alertService.update(
       id,
       _omit(updatePayload, ['project', 'lastTriggered', 'channels']),
@@ -380,6 +470,14 @@ export class AlertController {
     })
     if (!updatedAlert)
       throw new NotFoundException('Alert not found after update')
+
+    if (ruleChanged) {
+      await this.alertLifecycle.recordRuleRevision(
+        updatedAlert,
+        currentRuleVersion,
+        uid,
+      )
+    }
 
     return {
       ..._omit(updatedAlert, ['project']),

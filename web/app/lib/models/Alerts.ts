@@ -5,6 +5,9 @@ export interface Alerts {
   id: string
   pid: string
   name: string
+  ruleVersion?: number
+  lifecycleStatus?: 'triggered' | 'acknowledged' | 'recovered' | null
+  currentIncidentId?: string | null
   queryMetric: (typeof QUERY_METRIC)[keyof typeof QUERY_METRIC]
   queryCondition: (typeof QUERY_CONDITION)[keyof typeof QUERY_CONDITION] | null
   queryValue: number | null

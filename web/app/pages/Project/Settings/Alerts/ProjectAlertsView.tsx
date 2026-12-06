@@ -15,6 +15,7 @@ import {
   UsersIcon,
   FileTextIcon,
   BellSlashIcon,
+  ClockIcon,
 } from '@phosphor-icons/react'
 import { useMemo, useState, useEffect } from 'react'
 import { Trans, useTranslation } from 'react-i18next'
@@ -37,6 +38,7 @@ import { Text } from '~/ui/Text'
 import routes from '~/utils/routes'
 
 import ProjectAlertsSettings from './ProjectAlertsSettings'
+import AlertHistoryModal from './AlertHistoryModal'
 import Alert from '~/ui/Alert'
 
 const COLOUR_QUERY_METRIC_MAPPING: Record<
@@ -76,9 +78,11 @@ interface AlertRowProps {
   active: boolean
   queryMetric: (typeof QUERY_METRIC)[keyof typeof QUERY_METRIC]
   lastTriggered: string | null
+  lifecycleStatus?: Alerts['lifecycleStatus']
   channels?: Alerts['channels']
   deleteAlert: (id: string) => void
   openAlert: (id: string) => void
+  showHistory: (alert: Pick<Alerts, 'id' | 'name'>) => void
   queryMetricTMapping: any
 }
 
@@ -88,9 +92,11 @@ const AlertRow = ({
   active,
   queryMetric,
   lastTriggered,
+  lifecycleStatus,
   channels,
   openAlert,
   deleteAlert,
+  showHistory,
   queryMetricTMapping,
 }: AlertRowProps) => {
   const {
@@ -166,6 +172,30 @@ const AlertRow = ({
                   label={queryMetricTMapping[queryMetric]}
                   className='text-[10px]'
                 />
+                {lifecycleStatus === 'recovered' ? (
+                  <Badge
+                    colour='green'
+                    size='sm'
+                    label='已恢复'
+                    className='text-[10px]'
+                  />
+                ) : null}
+                {lifecycleStatus === 'acknowledged' ? (
+                  <Badge
+                    colour='yellow'
+                    size='sm'
+                    label='已确认'
+                    className='text-[10px]'
+                  />
+                ) : null}
+                {lifecycleStatus === 'triggered' ? (
+                  <Badge
+                    colour='red'
+                    size='sm'
+                    label='触发中'
+                    className='text-[10px]'
+                  />
+                ) : null}
                 {/* Mobile: Show last triggered */}
                 <Text
                   as='span'
@@ -199,6 +229,18 @@ const AlertRow = ({
 
             {/* Action buttons */}
             <div className='flex items-center gap-1'>
+              <button
+                type='button'
+                onClick={(e) => {
+                  e.stopPropagation()
+                  showHistory({ id, name })
+                }}
+                aria-label='查看告警历史'
+                title='告警历史与通知记录'
+                className='rounded-md border border-transparent p-1.5 text-gray-500 transition-colors hover:border-gray-300 hover:bg-white hover:text-gray-700 dark:text-slate-400 hover:dark:border-slate-600 dark:hover:bg-slate-800 dark:hover:text-slate-300'
+              >
+                <ClockIcon className='size-4' />
+              </button>
               <button
                 type='button'
                 onClick={(e) => {
@@ -267,6 +309,11 @@ const ProjectAlertsInner = ({
   const [page, setPage] = useState(1)
 
   const [error, setError] = useState<string | null>(null)
+
+  const [historyAlert, setHistoryAlert] = useState<Pick<
+    Alerts,
+    'id' | 'name'
+  > | null>(null)
 
   const isLoading = fetcher.state !== 'idle'
 
@@ -539,6 +586,7 @@ const ProjectAlertsInner = ({
                   {...alert}
                   openAlert={openAlert}
                   deleteAlert={onDelete}
+                  showHistory={setHistoryAlert}
                   queryMetricTMapping={queryMetricTMapping}
                 />
               ))}
@@ -560,6 +608,14 @@ const ProjectAlertsInner = ({
         isOpened={isPaidFeatureOpened}
         onClose={() => setIsPaidFeatureOpened(false)}
       />
+      {historyAlert ? (
+        <AlertHistoryModal
+          projectId={id}
+          alert={historyAlert}
+          canManage={canManageAlerts}
+          onClose={() => setHistoryAlert(null)}
+        />
+      ) : null}
     </>
   )
 }

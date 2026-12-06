@@ -11,6 +11,7 @@ import { ApiProperty } from '@nestjs/swagger'
 import { Project } from '../../project/entity/project.entity'
 import { NotificationChannel } from '../../notification-channel/entity/notification-channel.entity'
 import { QueryCondition, QueryMetric, QueryTime } from '../dto/alert.dto'
+import type { AlertIncidentStatus } from '../lifecycle/alert-window-lifecycle'
 
 @Entity()
 export class Alert {
@@ -30,6 +31,32 @@ export class Alert {
     default: true,
   })
   active: boolean
+
+  @ApiProperty()
+  @Column({ name: 'rule_version', type: 'int', default: 1 })
+  ruleVersion: number
+
+  @ApiProperty({
+    enum: ['triggered', 'acknowledged', 'recovered'],
+    nullable: true,
+  })
+  @Column({
+    name: 'lifecycle_status',
+    type: 'varchar',
+    length: 32,
+    nullable: true,
+    default: null,
+  })
+  lifecycleStatus: AlertIncidentStatus | null
+
+  @Column({
+    name: 'current_incident_id',
+    type: 'varchar',
+    length: 36,
+    nullable: true,
+    default: null,
+  })
+  currentIncidentId: string | null
 
   @Column({
     type: 'boolean',
