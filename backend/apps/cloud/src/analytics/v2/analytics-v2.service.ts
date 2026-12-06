@@ -143,9 +143,10 @@ export class AnalyticsV2Service {
     to?: string
     timeBucket?: TimeBucketType
     timezone?: string
+    rangeVersion?: string
     allTimeEventTypes?: readonly EventsAllTimeType[]
   }): Promise<ResolvedTimeframe> {
-    const { pid, dataType, from, to, timezone } = opts
+    const { pid, dataType, from, to, timezone, rangeVersion } = opts
 
     const safeTimezone = this.analyticsService.getSafeTimezone(timezone)
 
@@ -195,6 +196,11 @@ export class AnalyticsV2Service {
         period ?? undefined,
         safeTimezone,
         diff,
+        true,
+        undefined,
+        // The dashboard always sends the current unified rule; direct API
+        // clients can opt back into the legacy UTC-date expansion with v1.
+        rangeVersion === 'v1' ? 'v1' : 'v2',
       )
 
     return {
@@ -311,6 +317,7 @@ export class AnalyticsV2Service {
       from: dto.from,
       to: dto.to,
       timezone: dto.timezone,
+      rangeVersion: dto.rangeVersion,
       ...(isOutbound ? { allTimeEventTypes: ['outbound'] as const } : {}),
     })
 
@@ -484,6 +491,7 @@ export class AnalyticsV2Service {
       to: dto.to,
       timeBucket: dto.timeBucket,
       timezone: dto.timezone,
+      rangeVersion: dto.rangeVersion,
     })
 
     const mode = dto.mode || ChartRenderMode.PERIODICAL
@@ -576,6 +584,10 @@ export class AnalyticsV2Service {
       dto.timezone,
       v1FiltersJson,
       false,
+      undefined,
+      // Keep the summary total on the same inclusive-day boundary version as
+      // the timeseries chart and the breakdown/CSV export.
+      dto.rangeVersion === 'v1' ? 'v1' : 'v2',
     )
 
     const summary = result?.[pid] as V1TrafficSummary | undefined
@@ -609,6 +621,7 @@ export class AnalyticsV2Service {
       from: dto.from,
       to: dto.to,
       timezone: dto.timezone,
+      rangeVersion: dto.rangeVersion,
     })
 
     const customs = await this.analyticsService.getCustomEvents(
@@ -651,6 +664,7 @@ export class AnalyticsV2Service {
       from: dto.from,
       to: dto.to,
       timezone: dto.timezone,
+      rangeVersion: dto.rangeVersion,
     })
 
     const parsedMetrics = this.analyticsService.parseMetrics(dto.metrics)
@@ -709,6 +723,7 @@ export class AnalyticsV2Service {
       from: dto.from,
       to: dto.to,
       timezone: dto.timezone,
+      rangeVersion: dto.rangeVersion,
     })
 
     const properties = await this.analyticsService.getPageProperties(
@@ -756,6 +771,7 @@ export class AnalyticsV2Service {
       to: dto.to,
       timeBucket: dto.timeBucket,
       timezone: dto.timezone,
+      rangeVersion: dto.rangeVersion,
     })
 
     const chart = (await this.analyticsService.getPerfChartData(
@@ -911,6 +927,7 @@ export class AnalyticsV2Service {
       to: dto.to,
       timeBucket: dto.timeBucket,
       timezone: dto.timezone,
+      rangeVersion: dto.rangeVersion,
     })
 
     const mode = dto.mode || ChartRenderMode.PERIODICAL
@@ -995,6 +1012,7 @@ export class AnalyticsV2Service {
       from: dto.from,
       to: dto.to,
       timezone: dto.timezone,
+      rangeVersion: dto.rangeVersion,
     })
 
     const baseParams = {
@@ -1064,6 +1082,7 @@ export class AnalyticsV2Service {
       from: dto.from,
       to: dto.to,
       timezone: dto.timezone,
+      rangeVersion: dto.rangeVersion,
     })
 
     const limit = dto.limit ?? DEFAULT_BREAKDOWN_LIMIT
@@ -1107,6 +1126,7 @@ export class AnalyticsV2Service {
       to: dto.to,
       timeBucket: dto.timeBucket,
       timezone: dto.timezone,
+      rangeVersion: dto.rangeVersion,
     })
 
     const mode = dto.mode || ChartRenderMode.PERIODICAL
@@ -1207,6 +1227,7 @@ export class AnalyticsV2Service {
       from: dto.from,
       to: dto.to,
       timezone: dto.timezone,
+      rangeVersion: dto.rangeVersion,
     })
 
     const overview = await this.analyticsService.getErrorOverview(
@@ -1250,6 +1271,7 @@ export class AnalyticsV2Service {
       to: dto.to,
       timeBucket: dto.timeBucket,
       timezone: dto.timezone,
+      rangeVersion: dto.rangeVersion,
     })
 
     const details = await this.analyticsService.getErrorDetails(
@@ -1282,6 +1304,7 @@ export class AnalyticsV2Service {
       from: dto.from,
       to: dto.to,
       timezone: dto.timezone,
+      rangeVersion: dto.rangeVersion,
     })
 
     const limit = dto.limit ?? 10
@@ -1339,6 +1362,7 @@ export class AnalyticsV2Service {
       from: dto.from,
       to: dto.to,
       timezone: dto.timezone,
+      rangeVersion: dto.rangeVersion,
       allTimeEventTypes:
         eventType === 'traffic'
           ? ['pageview', 'custom_event', 'error']
@@ -1414,6 +1438,7 @@ export class AnalyticsV2Service {
       from: dto.from,
       to: dto.to,
       timezone: dto.timezone,
+      rangeVersion: dto.rangeVersion,
     })
 
     const limit = dto.limit ?? DEFAULT_BREAKDOWN_LIMIT
@@ -1482,6 +1507,7 @@ export class AnalyticsV2Service {
       from: dto.from,
       to: dto.to,
       timezone: dto.timezone,
+      rangeVersion: dto.rangeVersion,
     })
 
     const limit = dto.limit ?? DEFAULT_BREAKDOWN_LIMIT
@@ -1633,6 +1659,7 @@ export class AnalyticsV2Service {
       to: dto.to,
       timeBucket: dto.timeBucket,
       timezone: dto.timezone,
+      rangeVersion: dto.rangeVersion,
       allTimeEventTypes: ['custom_event'],
     })
 

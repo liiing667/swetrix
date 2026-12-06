@@ -98,6 +98,7 @@ import SearchFilters from './components/SearchFilters'
 import { ProjectView, ProjectViewCustomEvent } from './interfaces/traffic'
 import { V2Filter } from '~/api/v2/types'
 import { parseFiltersFromUrl } from '~/utils/analyticsUrl'
+import { addDaysYmd, enumerateDays, localDayLabel } from '~/utils/reportRange'
 import {
   getProjectViewCreateType,
   getProjectViewFilterOptions,
@@ -448,8 +449,21 @@ const ViewProjectContent = () => {
     const to = searchParams.get('to')
 
     if (from && to) {
-      const fromDate = new Date(from)
-      const toDate = new Date(to)
+      // Canonical custom ranges are YYYY-MM-DD inclusive day labels (the
+      // report timezone is applied server-side). Parse them as local
+      // calendar dates so the date picker highlights exactly the cells the
+      // user chose; full ISO timestamps (legacy links / chart windows) keep
+      // their absolute-instant parsing.
+      const parseRangeDate = (raw: string): Date => {
+        const dayMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(raw)
+        if (dayMatch) {
+          const [, y, m, d] = dayMatch
+          return new Date(Number(y), Number(m) - 1, Number(d))
+        }
+        return new Date(raw)
+      }
+      const fromDate = parseRangeDate(from)
+      const toDate = parseRangeDate(to)
 
       if (fromDate.getDate() && toDate.getDate()) {
         return [fromDate, toDate]
@@ -626,7 +640,10 @@ const ViewProjectContent = () => {
     const findActivePeriod = _find(periodPairs, (p) => p.period === period)
 
     if (findActivePeriod?.period === 'custom' && dateRange) {
-      return dayjs.utc(dateRange[1]).diff(dayjs.utc(dateRange[0]), 'day')
+      return enumerateDays(
+        localDayLabel(dateRange[0]),
+        localDayLabel(dateRange[1] ?? dateRange[0]),
+      ).length - 1
     }
 
     return findActivePeriod?.countDays || 0
@@ -656,16 +673,17 @@ const ViewProjectContent = () => {
         )
 
         if (period === 'custom' && dateRange) {
-          // For custom period, calculate the same duration before the start date
-          const from = dayjs.utc(dateRange[0])
-          const to = dayjs.utc(dateRange[1])
-          const daysDiff = to.diff(from, 'day') + 1
+          // For custom period, shift the inclusive day labels back by the
+          // same number of days. Calendar-label arithmetic is timezone
+          // independent and matches the v2 inclusive-day boundary rule.
+          const startLabel = localDayLabel(dateRange[0])
+          const endLabel = localDayLabel(dateRange[1] ?? dateRange[0])
+          const dayCount = enumerateDays(startLabel, endLabel).length
+          const prevTo = addDaysYmd(startLabel, -1)
+          const prevFrom = addDaysYmd(prevTo, -(dayCount - 1))
 
-          const prevTo = from.subtract(1, 'day')
-          const prevFrom = prevTo.subtract(daysDiff - 1, 'day')
-
-          compareFrom = prevFrom.format('YYYY-MM-DD')
-          compareTo = prevTo.format('YYYY-MM-DD')
+          compareFrom = prevFrom
+          compareTo = prevTo
         } else if (currentActivePeriod?.countDays) {
           // For preset periods, use countDays to calculate previous period
           const now = dayjs.utc()
@@ -680,9 +698,12 @@ const ViewProjectContent = () => {
           compareTo = prevTo.format('YYYY-MM-DD')
         }
       } else if (activePeriodCompare === 'custom' && dateRangeCompare) {
-        // Use custom compare date range
-        compareFrom = dayjs.utc(dateRangeCompare[0]).format('YYYY-MM-DD')
-        compareTo = dayjs.utc(dateRangeCompare[1]).format('YYYY-MM-DD')
+        // The compare picker works with browser calendar cells; derive the
+        // inclusive day labels with local components (UTC formatting would
+        // shift midnight boundaries for non-UTC browsers) and let the v2
+        // boundary kernel interpret them in the report timezone.
+        compareFrom = localDayLabel(dateRangeCompare[0])
+        compareTo = localDayLabel(dateRangeCompare[1] ?? dateRangeCompare[0])
       }
 
       if (compareFrom && compareTo) {

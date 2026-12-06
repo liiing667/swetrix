@@ -23,5 +23,11 @@
     // from generated source code references.
     // This improves issue grouping in Sentry.
     "sourceRoot": "/"
-  }
+  },
+  "exclude": [
+    "node_modules",
+    "dist",
+    "tests/cross-tz-report-range.test.ts",
+    "scripts/cross-tz-report-consistency-flow.ts"
+  ]
 }

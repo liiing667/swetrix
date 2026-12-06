@@ -26,6 +26,8 @@
     "test:v2": "jest --config jest.v2.config.js",
     "test:idempotency": "jest --config jest.idempotency.config.js",
     "test:community-startup": "node --test tests/community-*.test.*",
+    "test:cross-tz-range": "node --no-warnings --experimental-strip-types tests/cross-tz-report-range.test.ts",
+    "flow:cross-tz-report": "node --no-warnings --experimental-strip-types scripts/cross-tz-report-consistency-flow.ts",
     "find-deadcode": "ts-prune",
     "sentry:sourcemaps": "sentry-cli sourcemaps inject --org swetrix --project swetrix-api ./dist && sentry-cli sourcemaps upload --org swetrix --project swetrix-api ./dist",
     "knip": "knip"

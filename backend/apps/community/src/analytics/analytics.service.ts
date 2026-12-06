@@ -63,6 +63,10 @@ import {
 import { clickhouse } from '../common/integrations/clickhouse'
 import { getDomainsForRefName } from './utils/referrers.map'
 import {
+  resolveReportRange,
+  type ReportRangeRuleVersion,
+} from './utils/report-range'
+import {
   getFunnelClickhouse,
   getIPDetails,
   hash,
@@ -1118,11 +1122,15 @@ export class AnalyticsService {
     safeTimezone: string,
     diff?: number,
     checkTimebucket = true,
+    rangeRuleVersion?: ReportRangeRuleVersion | string,
   ): IGetGroupFromTo {
     let groupFrom: dayjs.Dayjs
     let groupTo: dayjs.Dayjs
     let groupFromUTC: string
     let groupToUTC: string
+    // Formatted wall bounds from the v2 inclusive-day kernel take
+    // precedence over the dayjs formatting at the end of this method.
+    let customWallBounds: { groupFrom: string; groupTo: string } | null = null
     const formatFrom = 'YYYY-MM-DD HH:mm:ss'
     const formatTo = 'YYYY-MM-DD HH:mm:ss'
     const djsNow = _includes(GMT_0_TIMEZONES, safeTimezone)
@@ -1157,6 +1165,26 @@ export class AnalyticsService {
         groupTo = dayjs.tz(from, safeTimezone).endOf('d')
         groupFromUTC = groupFrom.utc().format(formatFrom)
         groupToUTC = groupTo.utc().format(formatFrom)
+      } else if (rangeRuleVersion === 'v2' || rangeRuleVersion === 2) {
+        // Unified cross-surface boundary contract (see utils/report-range):
+        // date-only custom ranges are inclusive whole days in the report
+        // timezone so summary, chart endpoint, CSV export and detail rows
+        // share one boundary even across browser/project timezones.
+        const resolved = resolveReportRange({
+          from,
+          to,
+          timezone: safeTimezone,
+          ruleVersion: 2,
+          timeBucket: timeBucket ?? undefined,
+        })
+        groupFromUTC = resolved.groupFromUTC
+        groupToUTC = resolved.groupToUTC
+        customWallBounds = {
+          groupFrom: resolved.groupFrom,
+          groupTo: resolved.groupTo,
+        }
+        groupFrom = dayjs.utc(resolved.groupFromUTC)
+        groupTo = dayjs.utc(resolved.groupToUTC)
       } else {
         groupFrom = dayjs.utc(from)
         groupTo = dayjs.utc(to)
@@ -1213,8 +1241,10 @@ export class AnalyticsService {
       )
     }
 
-    const groupFromFormatted = groupFrom.format(formatFrom)
-    const groupToFormatted = groupTo.format(formatTo)
+    const groupFromFormatted =
+      customWallBounds?.groupFrom ?? groupFrom.format(formatFrom)
+    const groupToFormatted =
+      customWallBounds?.groupTo ?? groupTo.format(formatTo)
 
     return {
       // Timezone shifted time
@@ -3720,6 +3750,7 @@ export class AnalyticsService {
     timezone?: string,
     filters?: string,
     includeChart?: boolean,
+    rangeRuleVersion?: ReportRangeRuleVersion | string,
   ): Promise<IOverall> {
     const safeTimezone = this.getSafeTimezone(timezone)
 
@@ -3739,6 +3770,7 @@ export class AnalyticsService {
         safeTimezone,
         undefined,
         false,
+        rangeRuleVersion,
       )
 
     const result = {}

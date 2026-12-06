@@ -31,6 +31,11 @@ export const useV2CommonParams = (dataType: V2DataType) => {
     const common: V2CommonParams = {
       ...(isCustomRange ? { from, to } : { period }),
       timezone,
+      // Unify the inclusive start/end-day rule across summary, chart,
+      // breakdown/CSV export and the session detail list. The backend kernel
+      // interprets YYYY-MM-DD pairs as whole days in `timezone`; ISO
+      // timestamps keep their exact instants.
+      ...(isCustomRange ? { rangeVersion: 'v2' } : {}),
       filters: applicableFilters,
     }
 

@@ -44,6 +44,8 @@ export type V2CommonParams = {
   from?: string
   to?: string
   timezone?: string
+  /** Boundary rule version: `v2` = inclusive whole days in the report tz. */
+  rangeVersion?: string
   filters?: V2Filter[]
 }
 

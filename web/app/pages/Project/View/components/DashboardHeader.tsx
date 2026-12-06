@@ -21,6 +21,7 @@ import { BackButton } from './BackButton'
 import LiveVisitorsDropdown from './LiveVisitorsDropdown'
 import { RefreshStatsButton } from './RefreshStatsButton'
 import TBPeriodSelector from './TBPeriodSelector'
+import { buildCustomRangeQuery, localDayLabel } from '~/utils/reportRange'
 
 type ProfileTypeFilter = 'all' | 'anonymous' | 'identified'
 
@@ -236,8 +237,19 @@ const DashboardHeader = ({
                 const newSearchParams = new URLSearchParams(
                   searchParams.toString(),
                 )
-                newSearchParams.set('from', from.toISOString())
-                newSearchParams.set('to', to.toISOString())
+                // The picker edits calendar day labels in the browser; those
+                // labels define the inclusive report days and are interpreted
+                // in the report/project timezone by the backend v2 boundary
+                // kernel. Emitting browser-local midnight ISO instants here
+                // made the chart endpoint, CSV export and detail list clip the
+                // cross-midnight end day with different timezones.
+                const range = buildCustomRangeQuery({
+                  startDay: localDayLabel(from),
+                  endDay: localDayLabel(to ?? from),
+                })
+                newSearchParams.set('from', range.from)
+                newSearchParams.set('to', range.to)
+                newSearchParams.set('rangeVersion', range.rangeVersion)
                 newSearchParams.set('period', 'custom')
                 setSearchParams(newSearchParams)
               }}

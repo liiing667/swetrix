@@ -71,6 +71,21 @@ export class V2BaseQueryDto {
 
   @ApiProperty({
     required: false,
+    enum: ['v1', 'v2'],
+    description:
+      'Report range boundary rule version. `v2` (default for the dashboard) ' +
+      'interprets date-only custom ranges as inclusive whole days in the ' +
+      'provided timezone, unifying chart, CSV export and detail boundaries. ' +
+      '`v1` keeps the legacy UTC-date expansion for historical clients and ' +
+      'timezone-less records.',
+    example: 'v2',
+  })
+  @IsOptional()
+  @IsString()
+  rangeVersion?: string
+
+  @ApiProperty({
+    required: false,
     description:
       'JSON array of filter objects: [{ "dimension": "country", "operator": "is" | "is_not" | "contains" | "contains_not", "value": "US" | ["US", "DE"] | null, "key": "<meta key, for event_metadata / page_property>" }]',
     example: '[{"dimension":"country","operator":"is","value":"US"}]',
