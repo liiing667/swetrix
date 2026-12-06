@@ -35,11 +35,14 @@ import {
   HttpException,
   HttpStatus,
   StreamableFile,
+  Req,
+  ConflictException,
 } from '@nestjs/common'
 import type { Response as ExpressResponse } from 'express'
 
 import { OptionalJwtAccessTokenGuard } from '../auth/guards'
 import { Auth, Public } from '../auth/decorators'
+import { ApiKeyPrincipal } from '../api-key/api-key.types'
 import {
   AnalyticsService,
   DataType,
@@ -50,7 +53,9 @@ import { VALID_PERIODS } from './decorators/validate-period.decorator'
 import { CurrentUserId } from '../auth/decorators/current-user-id.decorator'
 import { DEFAULT_TIMEZONE } from '../user/entities/user.entity'
 import { AuthenticationGuard } from '../auth/guards/authentication.guard'
+import { Project } from '../project/entity/project.entity'
 import { PageviewsDto } from './dto/pageviews.dto'
+import { BatchEventsDto } from './dto/batch-events.dto'
 import { EventsDto } from './dto/events.dto'
 import { GetDataDto, ChartRenderMode } from './dto/getData.dto'
 import { GetCustomEventMetadata } from './dto/get-custom-event-meta.dto'
@@ -104,6 +109,13 @@ import { OutboundDto } from './dto/outbound.dto'
 import { eventTransformer } from './utils/transformers'
 import { enrichTrafficSource } from './utils/clickIdSources'
 import {
+  BATCH_RECORD_TTL_SECONDS,
+  BatchConflictError,
+  BatchValidationError,
+  createRedisBatchStore,
+  processBatch,
+} from './utils/batch-ingest'
+import {
   MAX_METRICS_IN_VIEW,
   ProjectViewCustomEventDto,
 } from '../project/dto/create-project-view.dto'
@@ -131,6 +143,9 @@ const DEFAULT_MEASURE = 'median'
 // Silent 200 response for bots
 // https://github.com/Swetrix/swetrix/issues/371
 const BOT_RESPONSE = { message: 'Bot traffic detected, request is ignored' }
+
+// Batch ingestion dedup records live in Redis (see analytics/utils/batch-ingest)
+const redisBatchStore = createRedisBatchStore(redis)
 
 // Performance object validator: none of the values cannot be bigger than 1000 * 60 * 5 (5 minutes) and are >= 0
 const MAX_PERFORMANCE_VALUE = 1000 * 60 * 5
@@ -2100,6 +2115,87 @@ export class AnalyticsController {
 
     const project = await this.analyticsService.validate(logDTO, origin, ip)
 
+    await this.processPageviewEvent(logDTO, project, headers, ip)
+
+    return {}
+  }
+
+  @Post('batch')
+  @ApiKeyCollection()
+  @ApiKeyAccess('events:write', 'body', 'pid')
+  @Public()
+  async logBatch(
+    @Body() batchDTO: BatchEventsDto,
+    @Headers() headers,
+    @Ip() reqIP,
+    @Req() request: { user?: { apiKeyAccess?: ApiKeyPrincipal } },
+  ) {
+    const { pid, batchId, events } = batchDTO
+    const { 'user-agent': userAgent, origin } = headers
+
+    const ip = getIPFromHeaders(headers) || reqIP || ''
+
+    const botResult = await this.analyticsService.checkBot(
+      pid,
+      userAgent,
+      headers,
+      ip,
+      headers.referer || headers.referrer,
+      null,
+      'pageview',
+    )
+
+    if (botResult.isBot) {
+      return BOT_RESPONSE
+    }
+
+    this.logger.log(
+      `pid: ${pid}, batchId: ${batchId}, events: ${events.length}`,
+      'POST /analytics/batch',
+    )
+
+    try {
+      // The project is resolved and pinned to the batch record at intake,
+      // so events that are retried after an API key rotation are still
+      // attributed to the original project.
+      return await processBatch({
+        pid,
+        batchId,
+        keyId: request.user?.apiKeyAccess?.id ?? null,
+        events,
+        store: redisBatchStore,
+        ttlSeconds: BATCH_RECORD_TTL_SECONDS,
+        sink: {
+          insert: async (event) => {
+            const eventDTO = { ...event, pid } as PageviewsDto
+            const project = await this.analyticsService.validate(
+              eventDTO,
+              origin,
+              ip,
+            )
+            await this.processPageviewEvent(eventDTO, project, headers, ip)
+          },
+        },
+      })
+    } catch (reason) {
+      if (reason instanceof BatchValidationError) {
+        throw new BadRequestException(reason.message)
+      }
+      if (reason instanceof BatchConflictError) {
+        throw new ConflictException(reason.message)
+      }
+      throw reason
+    }
+  }
+
+  private async processPageviewEvent(
+    logDTO: PageviewsDto,
+    project: Project,
+    headers,
+    ip: string,
+  ) {
+    const { 'user-agent': userAgent } = headers
+
     const [unique, psid, sid] =
       await this.analyticsService.generateAndStoreSessionId(
         logDTO.pid,
@@ -2246,8 +2342,6 @@ export class AnalyticsController {
         'Error occured while saving the log data',
       )
     }
-
-    return {}
   }
 
   // Fallback for logging pageviews for users with JavaScript disabled
