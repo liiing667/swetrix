@@ -62,6 +62,7 @@ import {
 } from './bot-detection.service'
 import { clickhouse } from '../common/integrations/clickhouse'
 import { getDomainsForRefName } from './utils/referrers.map'
+import { buildFunnelIdentityExpression } from './utils/funnel-identity'
 import {
   getFunnelClickhouse,
   getIPDetails,
@@ -2712,6 +2713,309 @@ export class AnalyticsService {
       )`
   }
 
+  /**
+   * Query-time person key for funnels. Linked anonymous and explicit identified
+   * events share the usr_ profile; unlinked anonymous events stay scoped to
+   * their daily psid so shared devices are not fused.
+   */
+  private buildFunnelIdentityExpression(
+    eventAlias = 'e',
+    aliasMapAlias = 'pam',
+  ): string {
+    return buildFunnelIdentityExpression(
+      eventAlias,
+      aliasMapAlias,
+      AnalyticsService.PROFILE_PREFIX_USER,
+    )
+  }
+
+  private buildCrossSessionFunnelStepDetailsQuery(
+    pagesStr: string,
+    sessionFiltersQuery: string,
+  ): string {
+    const identityExpression = this.buildFunnelIdentityExpression()
+
+    return `
+      WITH ${this.buildProfileAliasMapCTE()},
+      funnel_events AS (
+        SELECT
+          ${identityExpression} AS identity,
+          if(e.type = 'pageview', e.pg, e.event_name) AS value,
+          e.created AS created,
+          ifNull(e.cc, '') AS cc,
+          ifNull(e.dv, '') AS dv,
+          ifNull(e.br, '') AS br,
+          if(e.so IS NOT NULL AND e.so != '', e.so, if(domain(e.ref) != '', domain(e.ref), 'Direct / None')) AS source,
+          ifNull(e.ca, '') AS campaign,
+          ifNull(e.pg, '') AS page,
+          ifNull(e.profileId, '') AS profileId,
+          coalesce(
+            nullIf(pam.userProfileId, ''),
+            if(
+              startsWith(ifNull(e.profileId, ''), '${AnalyticsService.PROFILE_PREFIX_USER}'),
+              e.profileId,
+              ''
+            )
+          ) AS identifiedProfileId
+        FROM events e
+        LEFT JOIN profile_alias_map pam ON e.profileId = pam.anonProfileId
+        WHERE e.pid = {pid:FixedString(12)}
+          AND e.type IN ('pageview', 'custom_event')
+          AND e.psid != 0
+          ${sessionFiltersQuery}
+          AND e.created BETWEEN {groupFrom:String} AND {groupTo:String}
+      ),
+      funnel_identities AS (
+        SELECT
+          identity,
+          CAST(windowFunnel(86400)(created, ${pagesStr}) AS UInt64) AS level
+        FROM (
+          SELECT identity, value, created
+          FROM funnel_events
+        )
+        GROUP BY identity
+        HAVING level > 0
+      ),
+      expanded AS (
+        SELECT identity, arrayJoin(range(1, level + 1)) AS step
+        FROM funnel_identities
+      ),
+      identity_info AS (
+        SELECT
+          identity,
+          argMin(cc, created) AS cc,
+          argMin(dv, created) AS dv,
+          argMin(br, created) AS br,
+          argMin(source, created) AS source,
+          argMin(campaign, created) AS campaign,
+          argMin(page, created) AS page,
+          argMax(profileId, created) AS profileId,
+          argMax(identifiedProfileId, created) AS identifiedProfileId
+        FROM funnel_events
+        WHERE identity IN (SELECT identity FROM funnel_identities)
+        GROUP BY identity
+      )
+      SELECT step, type, val, cnt FROM (
+        SELECT e.step AS step, 'countries' AS type, si.cc AS val, count() AS cnt
+        FROM expanded e
+        INNER JOIN identity_info si ON e.identity = si.identity
+        WHERE si.cc != ''
+        GROUP BY e.step, si.cc
+
+        UNION ALL
+
+        SELECT e.step AS step, 'devices' AS type, si.dv AS val, count() AS cnt
+        FROM expanded e
+        INNER JOIN identity_info si ON e.identity = si.identity
+        WHERE si.dv != ''
+        GROUP BY e.step, si.dv
+
+        UNION ALL
+
+        SELECT e.step AS step, 'browsers' AS type, si.br AS val, count() AS cnt
+        FROM expanded e
+        INNER JOIN identity_info si ON e.identity = si.identity
+        WHERE si.br != ''
+        GROUP BY e.step, si.br
+
+        UNION ALL
+
+        SELECT e.step AS step, 'sources' AS type, si.source AS val, count() AS cnt
+        FROM expanded e
+        INNER JOIN identity_info si ON e.identity = si.identity
+        GROUP BY e.step, si.source
+
+        UNION ALL
+
+        SELECT e.step AS step, 'campaigns' AS type, si.campaign AS val, count() AS cnt
+        FROM expanded e
+        INNER JOIN identity_info si ON e.identity = si.identity
+        WHERE si.campaign != ''
+        GROUP BY e.step, si.campaign
+
+        UNION ALL
+
+        SELECT e.step AS step, 'pages' AS type, si.page AS val, count() AS cnt
+        FROM expanded e
+        INNER JOIN identity_info si ON e.identity = si.identity
+        WHERE si.page != ''
+        GROUP BY e.step, si.page
+
+        UNION ALL
+
+        SELECT e.step AS step, 'profileTypes' AS type, if(startsWith(si.identifiedProfileId, '${AnalyticsService.PROFILE_PREFIX_USER}'), 'identified', 'anonymous') AS val, count() AS cnt
+        FROM expanded e
+        INNER JOIN identity_info si ON e.identity = si.identity
+        WHERE si.profileId != ''
+        GROUP BY e.step, val
+      )
+      ORDER BY step, type, cnt DESC, val ASC
+      LIMIT 5 BY step, type
+    `
+  }
+
+  private buildCrossSessionFunnelQualifiedCte(
+    pagesStr: string,
+    sessionFiltersQuery: string,
+    levelCondition: string,
+  ): string {
+    const identityExpression = this.buildFunnelIdentityExpression()
+
+    return `
+      funnel_events AS (
+        SELECT
+          ${identityExpression} AS identity,
+          e.psid AS psid,
+          if(e.type = 'pageview', e.pg, e.event_name) AS value,
+          e.created AS created
+        FROM events e
+        LEFT JOIN profile_alias_map pam ON e.profileId = pam.anonProfileId
+        WHERE e.pid = {pid:FixedString(12)}
+          AND e.type IN ('pageview', 'custom_event')
+          AND e.psid != 0
+          ${sessionFiltersQuery}
+          AND e.created BETWEEN {groupFrom:String} AND {groupTo:String}
+      ),
+      funnel_identities AS (
+        SELECT
+          identity,
+          CAST(windowFunnel(86400)(created, ${pagesStr}) AS UInt64) AS level
+        FROM funnel_events
+        GROUP BY identity
+      ),
+      funnel_qualified AS (
+        SELECT DISTINCT fe.psid
+        FROM funnel_events fe
+        INNER JOIN funnel_identities fi ON fe.identity = fi.identity
+        WHERE ${levelCondition}
+      )
+    `
+  }
+
+  private buildCrossSessionFunnelTimeToConvertQuery(
+    pages: string[],
+    sessionFiltersQuery: string,
+  ): string {
+    const identityExpression = this.buildFunnelIdentityExpression()
+    const valueExpression = `if(e.type = 'pageview', e.pg, e.event_name)`
+    const funnelStepCtes = _join(
+      _map(pages, (_value, index) => {
+        const step = index + 1
+
+        if (step === 1) {
+          return `
+            funnel_step_1 AS (
+              SELECT
+                identity,
+                created AS firstStepAt,
+                created AS step1At,
+                eventIndex AS step1Index
+              FROM funnel_events
+              WHERE value = {v0:String}
+            )
+          `
+        }
+
+        const previousStep = step - 1
+
+        return `
+          funnel_step_${step} AS (
+            SELECT
+              prev.identity,
+              prev.firstStepAt,
+              min(e.created) AS step${step}At,
+              min(e.eventIndex) AS step${step}Index
+            FROM funnel_step_${previousStep} prev
+            INNER JOIN funnel_events e ON e.identity = prev.identity
+              AND e.value = {v${index}:String}
+              AND e.eventIndex > prev.step${previousStep}Index
+              AND e.created <= addSeconds(prev.firstStepAt, 86400)
+            GROUP BY prev.identity, prev.firstStepAt
+          )
+        `
+      }),
+      ',',
+    )
+    const finalStep = pages.length
+
+    return `
+      WITH ${this.buildProfileAliasMapCTE()},
+      funnel_events AS (
+        SELECT
+          ${identityExpression} AS identity,
+          e.psid AS psid,
+          e.type AS type,
+          ${valueExpression} AS value,
+          e.created AS created,
+          row_number() OVER (
+            PARTITION BY ${identityExpression}
+            ORDER BY e.created, ${valueExpression}
+          ) AS eventIndex
+        FROM events e
+        LEFT JOIN profile_alias_map pam ON e.profileId = pam.anonProfileId
+        WHERE e.pid = {pid:FixedString(12)}
+          AND e.type IN ('pageview', 'custom_event')
+          AND e.psid != 0
+          ${sessionFiltersQuery}
+          AND e.created BETWEEN {groupFrom:String} AND {groupTo:String}
+      ),
+      ${funnelStepCtes},
+      funnel_identities AS (
+        SELECT
+          identity,
+          argMin(firstStepAt, rawConversionAt) AS firstStepAt,
+          min(rawConversionAt) AS conversionAt
+        FROM (
+          SELECT
+            identity,
+            firstStepAt,
+            step${finalStep}At AS rawConversionAt
+          FROM funnel_step_${finalStep}
+        )
+        GROUP BY identity
+      ),
+      identity_starts AS (
+        SELECT
+          fi.identity,
+          min(s.firstSeen) AS sessionStart
+        FROM funnel_identities fi
+        INNER JOIN funnel_events fe ON fe.identity = fi.identity
+        INNER JOIN (
+          SELECT psid, firstSeen, lastSeen
+          FROM sessions FINAL
+          WHERE pid = {pid:FixedString(12)}
+        ) s ON s.psid = fe.psid
+        WHERE s.firstSeen <= fi.firstStepAt
+          AND s.lastSeen >= fi.conversionAt
+        GROUP BY fi.identity
+      ),
+      first_pages AS (
+        SELECT
+          fi.identity,
+          min(fe.created) AS firstPageAt
+        FROM funnel_identities fi
+        INNER JOIN identity_starts ss ON fi.identity = ss.identity
+        INNER JOIN funnel_events fe ON fe.identity = fi.identity
+        WHERE fe.type = 'pageview'
+          AND fe.created BETWEEN ss.sessionStart AND fi.conversionAt
+        GROUP BY fi.identity
+      )
+      SELECT
+        round(avgOrNull(if(sessionStart > toDateTime(0) AND sessionStart <= conversionAt, dateDiff('second', sessionStart, conversionAt), NULL)), 2) AS averageSession,
+        quantileExactOrNull(0.5)(if(sessionStart > toDateTime(0) AND sessionStart <= conversionAt, dateDiff('second', sessionStart, conversionAt), NULL)) AS medianSession,
+        quantileExactOrNull(0.75)(if(sessionStart > toDateTime(0) AND sessionStart <= conversionAt, dateDiff('second', sessionStart, conversionAt), NULL)) AS p75Session,
+        round(avgOrNull(if(firstPageAt > toDateTime(0) AND firstPageAt <= conversionAt, dateDiff('second', firstPageAt, conversionAt), NULL)), 2) AS averageFirstPage,
+        quantileExactOrNull(0.5)(if(firstPageAt > toDateTime(0) AND firstPageAt <= conversionAt, dateDiff('second', firstPageAt, conversionAt), NULL)) AS medianFirstPage,
+        quantileExactOrNull(0.75)(if(firstPageAt > toDateTime(0) AND firstPageAt <= conversionAt, dateDiff('second', firstPageAt, conversionAt), NULL)) AS p75FirstPage,
+        round(avgOrNull(if(firstStepAt > toDateTime(0) AND firstStepAt <= conversionAt, dateDiff('second', firstStepAt, conversionAt), NULL)), 2) AS averageFirstStep,
+        quantileExactOrNull(0.5)(if(firstStepAt > toDateTime(0) AND firstStepAt <= conversionAt, dateDiff('second', firstStepAt, conversionAt), NULL)) AS medianFirstStep,
+        quantileExactOrNull(0.75)(if(firstStepAt > toDateTime(0) AND firstStepAt <= conversionAt, dateDiff('second', firstStepAt, conversionAt), NULL)) AS p75FirstStep
+      FROM funnel_identities fi
+      LEFT JOIN identity_starts ss ON fi.identity = ss.identity
+      LEFT JOIN first_pages fp ON fi.identity = fp.identity
+    `
+  }
+
   private getSessionFirstSeenKey(pid: string, sid: string): string {
     return `ses:fs:${pid}:${sid}`
   }
@@ -2894,6 +3198,7 @@ export class AnalyticsService {
     pages: string[],
     params: any,
     filtersQuery = '',
+    crossSession = true,
   ): Promise<IFunnel[]> {
     const pageParams: Record<string, string> = {}
     const sessionFiltersQuery = filtersQuery
@@ -2917,32 +3222,62 @@ export class AnalyticsService {
       ',',
     )
 
-    const query = `
-      SELECT
-        level,
-        count() as c
-      FROM (
+    const identityExpression = this.buildFunnelIdentityExpression()
+    const query = crossSession
+      ? `
+        WITH ${this.buildProfileAliasMapCTE()}
         SELECT
-          psid,
-          windowFunnel(86400)(created, ${pagesStr}) AS level
+          level,
+          count() as c
+        FROM (
+          SELECT
+            identity,
+            windowFunnel(86400)(created, ${pagesStr}) AS level
+          FROM (
+            SELECT
+              ${identityExpression} AS identity,
+              if(e.type = 'pageview', e.pg, e.event_name) AS value,
+              e.created AS created
+            FROM events e
+            LEFT JOIN profile_alias_map pam ON e.profileId = pam.anonProfileId
+            WHERE e.pid = {pid:FixedString(12)}
+              AND e.type IN ('pageview', 'custom_event')
+              AND e.psid != 0
+              ${sessionFiltersQuery}
+              AND e.created BETWEEN {groupFrom:String} AND {groupTo:String}
+          )
+          GROUP BY identity
+        )
+        WHERE level != 0
+        GROUP BY level
+        ORDER BY level DESC;
+      `
+      : `
+        SELECT
+          level,
+          count() as c
         FROM (
           SELECT
             psid,
-            if(type = 'pageview', pg, event_name) AS value,
-            created
-          FROM events
-          WHERE pid = {pid:FixedString(12)}
-          AND type IN ('pageview', 'custom_event')
-          AND psid != 0
-          ${sessionFiltersQuery}
-          AND created BETWEEN {groupFrom:String} AND {groupTo:String}
+            windowFunnel(86400)(created, ${pagesStr}) AS level
+          FROM (
+            SELECT
+              psid,
+              if(type = 'pageview', pg, event_name) AS value,
+              created
+            FROM events
+            WHERE pid = {pid:FixedString(12)}
+            AND type IN ('pageview', 'custom_event')
+            AND psid != 0
+            ${sessionFiltersQuery}
+            AND created BETWEEN {groupFrom:String} AND {groupTo:String}
+          )
+          GROUP BY psid
         )
-        GROUP BY psid
-      )
-      WHERE level != 0
-      GROUP BY level
-      ORDER BY level DESC;
-    `
+        WHERE level != 0
+        GROUP BY level
+        ORDER BY level DESC;
+      `
 
     const { data } = await clickhouse
       .query({
@@ -2962,6 +3297,7 @@ export class AnalyticsService {
     pages: string[],
     params: any,
     filtersQuery = '',
+    crossSession = true,
   ): Promise<FunnelStepDetails> {
     const pageParams: Record<string, string> = {}
     const sessionFiltersQuery = filtersQuery
@@ -2984,7 +3320,12 @@ export class AnalyticsService {
       ',',
     )
 
-    const query = `
+    const query = crossSession
+      ? this.buildCrossSessionFunnelStepDetailsQuery(
+          pagesStr,
+          sessionFiltersQuery,
+        )
+      : `
       WITH funnel_sessions AS (
         SELECT
           psid,
@@ -3130,6 +3471,7 @@ export class AnalyticsService {
     skip = 0,
     filtersQuery = '',
     dropoff = false,
+    crossSession = true,
   ): Promise<object | void> {
     const pageParams: Record<string, string> = {}
     const levelCondition = dropoff
@@ -3155,9 +3497,19 @@ export class AnalyticsService {
       ',',
     )
 
+    const crossLevelCondition = dropoff
+      ? 'fi.level = {step:UInt32}'
+      : 'fi.level >= {step:UInt32}'
     const query = `
       WITH ${this.buildProfileAliasMapCTE()},
-      funnel_qualified AS (
+      ${
+        crossSession
+          ? this.buildCrossSessionFunnelQualifiedCte(
+              pagesStr,
+              sessionFiltersQuery,
+              crossLevelCondition,
+            )
+          : `funnel_qualified AS (
         SELECT psid
         FROM (
           SELECT
@@ -3178,7 +3530,8 @@ export class AnalyticsService {
           GROUP BY psid
         )
         WHERE ${levelCondition}
-      ),
+      )`
+      },
       distinct_sessions AS (
         SELECT
           CAST(psid, 'String') AS psidCasted,
@@ -3478,6 +3831,7 @@ export class AnalyticsService {
     pages: string[],
     params: any,
     filtersQuery = '',
+    crossSession = true,
   ): Promise<{
     fromSessionStart: IConversionTimeMetric
     fromFirstPage: IConversionTimeMetric
@@ -3545,7 +3899,12 @@ export class AnalyticsService {
     )
     const finalStep = pages.length
 
-    const query = `
+    const query = crossSession
+      ? this.buildCrossSessionFunnelTimeToConvertQuery(
+          pages,
+          sessionFiltersQuery,
+        )
+      : `
       WITH funnel_events AS (
         SELECT
           psid,

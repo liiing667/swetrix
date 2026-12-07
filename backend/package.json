@@ -26,6 +26,8 @@
     "test:v2": "jest --config jest.v2.config.js",
     "test:idempotency": "jest --config jest.idempotency.config.js",
     "test:community-startup": "node --test tests/community-*.test.*",
+    "test:funnel-identity": "node --experimental-strip-types --test tests/funnel-identity-merge.test.mjs",
+    "flow:anonymous-login-funnel": "node --experimental-strip-types --no-warnings scripts/run-anonymous-login-funnel-merge-flow.mjs",
     "find-deadcode": "ts-prune",
     "sentry:sourcemaps": "sentry-cli sourcemaps inject --org swetrix --project swetrix-api ./dist && sentry-cli sourcemaps upload --org swetrix --project swetrix-api ./dist",
     "knip": "knip"

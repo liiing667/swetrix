@@ -18,6 +18,8 @@ A funnel consists of 2 to 10 ordered steps. Each step can be either:
 
 Swetrix counts visitors who complete the steps in sequence, then calculates conversion and dropoff for each step. A visitor is only counted at a later step if they also completed all previous steps in the correct order.
 
+When a visitor browses anonymously and later calls [`identify()`](/visitor-identification) after signing in, Swetrix uses the same explicit profile-linking rules as the Profiles and Sessions views. The pre-login `anon_…` events and post-login `usr_…` events are evaluated as one person across the anonymous and logged-in visits, while the original anonymous events remain available in the session/profile timeline. Anonymous profiles without an explicit `profile_aliases` link are not merged across different daily visitor keys, so shared devices or NATs are not fused into one person. Public project share pages call the same funnel query and therefore show the same merged counts as the authenticated dashboard.
+
 The Funnels dashboard shows all saved funnels for the project. Each funnel card displays the funnel name and its steps, with page and event steps shown separately. Clicking a card opens the detailed analytics view for that saved funnel.
 
 ## Creating a Funnel

@@ -175,9 +175,11 @@ and the pre-login activity would stay orphaned.
 `identify()` solves this: when called, the server links the visitor's
 current anonymous profile to the identified one, and the dashboard
 attributes the anonymous activity — sessions, pageviews, events,
-errors — to the identified profile. Even the session during which the
-user signed in stays intact: the pageviews before and after login show
-up as one session under the identified profile.
+errors and funnel conversions — to the identified profile. Funnel
+counts use the same merged identity key as the profile and session
+details, including on public share pages. Even the session during which
+the user signed in stays intact: the pageviews before and after login
+show up as one session under the identified profile.
 
 The rules, in short:
 
